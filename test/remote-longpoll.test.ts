@@ -61,17 +61,20 @@ describe("long-polling claims", async () => {
   const state = async (id: number) => (await db.prepare("SELECT state FROM remote_calls WHERE id = ?").get(id) as { state: string }).state;
 
   test("a held claim takes a call queued by another process within a second; a repeat of its request id gets the same lease", async () => {
+    await db.prepare("UPDATE remote_helpers SET idle_claim_at = NULL WHERE token_id = ?").run(tokens.bob!.id);
     const first = claim("bob", { requestId: "longpoll-same-0001" });
-    await sleep(100);
+    // The claim records its helper as idle right before it is held: queued earlier, the call would be taken by its first try.
+    // A loaded test run can take seconds to get there.
+    const idleAt = async () => (await db.prepare("SELECT idle_claim_at FROM remote_helpers WHERE token_id = ?").get(tokens.bob!.id) as { idle_claim_at: number | null } | undefined)?.idle_claim_at ?? null;
+    for (const end = Date.now() + 10_000; (await idleAt()) === null && Date.now() < end;) await sleep(20);
     const again = claim("bob", { requestId: "longpoll-same-0001" });
-    await sleep(200);
+    await sleep(100);
     const at = Date.now();
     const id = await enqueue();
     const [a, b] = await Promise.all([first, again]);
     assert.equal(a.reply.lease?.id, id);
     assert.equal(b.reply.lease?.secret, a.reply.lease?.secret);
     assert.ok(Date.now() - at < 4000, `answered ${Date.now() - at} ms after the call was queued, well before the 5 s hold ended`);
-    // Under a loaded test run the claim can reach the server late, so only that it was held is fixed.
     assert.ok(a.held > 0, "the reply says how long it waited");
   });
 

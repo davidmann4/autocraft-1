@@ -16,7 +16,7 @@ import { parkJob } from "../src/runner/park.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { needsPg, TEST_PG_URL, testDatabase } from "./test-db.ts";
-import { JOBS_DOMAIN } from "../src/db/domains.ts";
+import { forgetDomainSetting, JOBS_DOMAIN } from "../src/db/domains.ts";
 import type { DbEvent } from "../src/db/index.ts";
 
 const T0 = "2026-01-01T00:00:00Z";
@@ -144,6 +144,8 @@ test("a batch with `commit` in a transaction that must run again under the write
     const db = queryDb(await t.open());
     const k = db.k as any;
     await db.run(k.insertInto("settings").values({ key: "writer_lock_domains", value: "jobs" }));
+    // The insert read the settings before it wrote one; without this the write below would see that reading, with no class enabled.
+    forgetDomainSetting();
     let runs = 0;
     const got = await db.write(async () => {
       runs++;

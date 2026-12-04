@@ -11,23 +11,34 @@ import type { Db } from "./helpers/raw-db.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
 
 const FAST = { retryMs: 100, checkMs: 100, leaseMs: 2_000, lossMs: 1_500, beatMs: 200, log: () => {} };
+// For the tests where the lease thread must renew through a dropped connection or the main thread's stall: on a loaded CI
+// node a renewal (a new connection, a query) can take seconds, longer than FAST's loss time.
+const ROOMY = { ...FAST, leaseMs: 6_000, lossMs: 4_500 };
 // With the write gate (src/db/write-mode.ts), as an app database has: a takeover holds it, so serializable fenced writes wait.
 const SETTINGS = "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE leader_leases (role TEXT PRIMARY KEY, holder TEXT NOT NULL, epoch BIGINT NOT NULL, expires_ms BIGINT NOT NULL); CREATE TABLE write_gate (id INTEGER PRIMARY KEY)";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const timeout = (ms: number) => new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`not within ${ms} ms`)), ms));
 const leaseBackend = async (admin: Db): Promise<number | undefined> =>
   (await admin.prepare("SELECT pid FROM pg_stat_activity WHERE application_name = 'autocraft-leader-runner' AND datname = current_database()").get() as { pid: number } | undefined)?.pid;
+/** The lease connection's backend once it is not `not`, waiting for the lease thread to open it up to `ms`. */
+const nextLeaseBackend = async (admin: Db, ms: number, not?: number): Promise<number | undefined> => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const pid = await leaseBackend(admin);
+    if ((pid !== undefined && pid !== not) || Date.now() > end) return pid;
+    await sleep(50);
+  }
+};
 
 test("a leader whose lease connection drops renews on a new one and keeps leading", { skip: needsPg }, async () => {
   const t = await testDatabase(SETTINGS);
   try {
     const [db, admin] = [await t.open(), await t.open()];
-    const a = (await elect(db, "runner", { ...FAST, url: t.target, holder: "a", replicas: 2 }))!;
-    await sleep(300);
-    const before = await leaseBackend(admin);
+    const a = (await elect(db, "runner", { ...ROOMY, url: t.target, holder: "a", replicas: 2 }))!;
+    const before = await nextLeaseBackend(admin, ROOMY.lossMs);
+    assert.ok(before !== undefined, "the lease thread opened its connection");
     await admin.prepare(`SELECT pg_terminate_backend(${before})`).all();
-    await sleep(2_500);
-    const after = await leaseBackend(admin);
+    const after = await nextLeaseBackend(admin, ROOMY.lossMs, before);
     assert.ok(after !== undefined && after !== before, "the lease is renewed on a new connection");
     assert.ok(!a.lost.aborted, "the drop alone is not a loss");
     setFence({ role: "runner", epoch: a.epoch });
@@ -46,15 +57,15 @@ test("a leader whose event loop stalls past the loss time keeps its lease; one s
   const t = await testDatabase(SETTINGS);
   try {
     const db = await t.open();
-    const a = (await elect(db, "runner", { ...FAST, url: t.target, holder: "a", replicas: 2, stallMs: 6_000, killOnStall: false }))!;
+    const a = (await elect(db, "runner", { ...ROOMY, url: t.target, holder: "a", replicas: 2, stallMs: 8_000, killOnStall: false }))!;
     await sleep(300);
-    block(3 * FAST.lossMs);
+    block(ROOMY.lossMs + 1_500);
     await sleep(500);
     assert.ok(!a.lost.aborted, `renewed meanwhile: a standby could not have led (${String((a.lost.reason as Error | undefined)?.message)})`);
     const lease = await db.prepare("SELECT holder, epoch FROM leader_leases WHERE role = 'runner'").get() as { holder: string; epoch: number };
     assert.equal(lease.holder, "a");
     assert.equal(Number(lease.epoch), a.epoch);
-    block(7_000);
+    block(9_000);
     await sleep(300);
     assert.ok(a.lost.aborted, "a leader hung past the stall limit makes way");
     await a.release();

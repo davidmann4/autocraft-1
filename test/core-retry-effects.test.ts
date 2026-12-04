@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { connectDb } from "../src/db/open.ts";
 import { retryRule, resetTries } from "../src/task/retry.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
+import { claimEffects, releaseEffects } from "../src/data/effects/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import type { Effect } from "../src/effects/contract.ts";
 import { REPORT_LOST } from "../src/task/contract.ts";
@@ -101,4 +102,30 @@ test("overlapping outbox runs send a row once, a thrown error is retried, and an
   const seen: string[] = [];
   await runOutbox(db, T0, { send: async (_d, row) => (seen.push(row.effect.kind === "status-comment" ? row.effect.line : ""), { ok: true, result: null }) });
   assert.deepEqual(seen.filter(Boolean), ["l2"]);
+});
+
+test("a run that had an item's older effect, given back by another run meanwhile, sends none of that item's newer ones", async () => {
+  const db = await connectDb(":memory:");
+  await writeSetting(db, "core_v2", "1");
+  const fx = (number: number, key: string): Effect => ({ item: { repo: "o/r", number }, as: null, key, kind: "comment", body: "b" });
+  const [b1] = await enqueue(db, [fx(1, "b1")], T0);
+  const [a1, a2] = await enqueue(db, [fx(2, "a1"), fx(2, "a2")], T0);
+  const [c1] = await enqueue(db, [fx(3, "c1")], T0);
+  const [a3] = await enqueue(db, [fx(2, "a3")], T0);
+  // Another run takes a1 while this one sends b1, so this one cannot claim a1 and gives a2 back; that run gives a1 back while
+  // this one sends c1. a3 lay past this run's first read and is due at its second.
+  const lease = "2026-01-01T01:00:00.000Z";
+  const sent: number[] = [];
+  await runOutbox(db, T0, {
+    limit: 4, atOnce: 1,
+    send: async (_d, row) => {
+      if (row.id === b1) assert.deepEqual([...await claimEffects(db, [a1!], T0, lease)], [a1]);
+      if (row.id === c1) await releaseEffects(db, [{ id: a1!, nextAt: T0 }], lease);
+      sent.push(row.id);
+      return { ok: true, result: null };
+    },
+  });
+  assert.ok(!sent.includes(a3!), `a3 went out while the item's older a1 and a2 were pending (sent ${sent.join(", ")})`);
+  await runOutbox(db, T0, { send: async (_d, row) => (sent.push(row.id), { ok: true, result: null }) });
+  assert.deepEqual(sent.filter((id) => [a1, a2, a3].includes(id)), [a1, a2, a3]);
 });
