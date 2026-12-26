@@ -202,9 +202,16 @@ export class TrainWrites {
     if (!input) return unknown(`${sha} is neither here nor on GitHub, and nothing says how it was built`);
     const some = input.entries.flatMap((id) => entries.find((entry) => entry.id === id) ?? []);
     if (some.length < input.entries.length) return unknown(`${sha} is neither here nor on GitHub, and an entry of it is gone`);
-    const built = await build(this.reach.git, input, some, await helpFor(this.reach, some, { key: sha }));
-    if (built.is !== "known") return built;
-    return built.value.tip.sha === sha ? known(null) : unknown(`building ${sha} again gave ${built.value.tip.sha}`);
+    const help = await helpFor(this.reach, some, { key: sha });
+    const made: string[] = [];
+    // AutoCraft was the only author when the car was built before approvers were named, or before theirs was bound to a GitHub id.
+    for (const author of [help.author, () => undefined]) {
+      const built = await build(this.reach.git, input, some, { ...help, author });
+      if (built.is !== "known") return built;
+      if (built.value.tip.sha === sha) return known(null);
+      made.push(built.value.tip.sha);
+    }
+    return unknown(`building ${sha} again gave ${made.join(" and ")}`);
   }
 
   async open({ sha, wait }: Of<"open">): Promise<Answer<null>> {

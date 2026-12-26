@@ -670,6 +670,16 @@ test("a merge commit names who approved the PR as its author, with AutoCraft as 
   assert.equal((await make()).tip.sha, car.tip.sha);
 });
 
+test("a car that AutoCraft alone was the author of is built again once its commit is lost, though its approver is known now", async () => {
+  const s = await setup();
+  const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  await approve(s.w, rows.entries[0]!.pr);
+  await s.w.db.prepare("INSERT INTO access (login, role, github_id) VALUES ('mira', 'maintainer', 7)").run();
+  rmSync(join(s.reach.git.git.dir, "objects", sha.slice(0, 2), sha.slice(2)));
+  assert.equal(value(await new TrainWrites(s.reach, rows).push(sha)), null);
+  assert.equal(s.at(["rev-parse", `refs/heads/${carBranch(sha)}`]), sha);
+});
+
 test("a job runs in one of the processes: another one waits for it, reads its result from the rows, and takes over when it dies", async (t) => {
   const s = await setup();
   // The hold lasts by a clock the test moves, so a machine that delays a renewal does not let it lapse.
